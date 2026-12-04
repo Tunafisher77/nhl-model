@@ -17,10 +17,9 @@ on:
         default: false
         type: boolean
   schedule:
-    # Publish once per day. Re-publishing the same sheet can retrigger
-    # Apps Script update mailers, generating repeated [UPDATED] emails.
-    # Manual workflow_dispatch remains available for genuine recovery.
-    - cron: '30 9 * * *'
+    # Early publication, then a backup. The publication log makes retries idempotent.
+    - cron: '17 10 * * *'
+    - cron: '37 13 * * *'
 
 permissions:
   contents: read
@@ -74,38 +73,34 @@ jobs:
           NHL_TARGET_DATE: ${{ github.event.inputs.target_date }}
         run: |
           python - <<'PY'
-          import os
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-          import google.auth
-          import gspread
+          import json
+          from datetime import date
+          from pathlib import Path
+          from nhl_publish import existing_publication, publication_book
+          from nhl_common import target_date
 
-          expected = os.environ.get("NHL_TARGET_DATE") or datetime.now(
-              ZoneInfo("America/Los_Angeles")
-          ).date().isoformat()
-          credentials, _ = google.auth.default(
-              scopes=["https://www.googleapis.com/auth/spreadsheets"]
-          )
-          book = gspread.authorize(credentials).open_by_key(os.environ["NHL_SPREADSHEET_ID"])
-          tabs = (
-              "NHL Game Email Summary",
-              "NHL Goal Scorer Email Summary",
-              "NHL Best Card Email Summary",
-          )
-          for tab in tabs:
-              values = book.worksheet(tab).get("A1:A2")
-              actual = values[1][0].strip() if len(values) > 1 and values[1] else ""
-              print(f"{tab}: published={actual}, expected={expected}")
-              if actual != expected:
-                  raise SystemExit(f"::error::{tab} not ready for email delivery")
-          print("All three NHL email summaries are ready for the mailer.")
+          run = json.loads(Path("nhl_run_manifest.json").read_text())
+          day = target_date()
+          if run["date"] != day.isoformat():
+              raise SystemExit("NHL run manifest used the wrong slate date")
+          status = run["status"]
+          if status in {"no-games", "prestart", "not-current-date", "past-pregame-cutoff"}:
+              print(f"Intentional skip for {day}: {status}")
+          elif status in {"published", "already-published"}:
+              if not existing_publication(publication_book(), day, verify_summaries=True):
+                  raise SystemExit(f"No publication marker for {day}")
+              print("All three NHL summaries are current and complete.")
+          else:
+              raise SystemExit(f"Unexpected NHL publication state: {status}")
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: nhl-output-${{ github.run_id }}
-          path: nhl_output.json
+          path: |
+            nhl_output.json
+            nhl_run_manifest.json
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 45
 
 # Recovery dispatch: 2026-11-23 missing scheduled delivery; no logic changes.

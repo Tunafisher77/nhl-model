@@ -7,6 +7,7 @@ import random
 import time
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
@@ -146,6 +147,7 @@ def fetch_skater_stats(season: int) -> dict[int, dict[str, Any]]:
     return {int(r["playerId"]): r for r in rows if r.get("playerId")}
 
 
+@lru_cache(maxsize=32)
 def fetch_roster(team: str) -> list[dict[str, Any]]:
     payload = get_json(f"{WEB_API}/roster/{team}/current")
     players: list[dict[str, Any]] = []
@@ -168,8 +170,8 @@ def fetch_game_active_player_ids(game_id: int) -> set[int]:
 
     Active-roster verification is protective but non-critical. If the NHL
     gamecenter endpoint is unavailable or rate-limited, return an empty set so
-    the caller keeps the statistical player pool instead of aborting the entire
-    daily email pipeline.
+    the caller can try a recent official lineup instead of treating an
+    unavailable response as evidence of active players.
     """
     url = f"{WEB_API}/gamecenter/{game_id}/boxscore"
     try:

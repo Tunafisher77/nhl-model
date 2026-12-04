@@ -2,72 +2,78 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict
-from datetime import datetime
 from pathlib import Path
 
-from nhl_common import PACIFIC, START_DATE, fetch_games, fetch_skater_stats, fetch_standings, previous_season_id, season_id, target_date, fetch_game_active_player_ids, fetch_recent_active_skater_ids
+from nhl_common import (
+    PACIFIC, START_DATE, fetch_games, fetch_skater_stats, fetch_standings,
+    previous_season_id, season_id, target_date,
+)
+from nhl_goal_backtest import goal_shadow
 from nhl_models import best_cards, build_player_pool, evaluate_games, goal_scorer_email
-from nhl_publish import publish_best_cards, publish_game_email, publish_goal_email
+from nhl_publish import existing_publication, publication_book, publish_slate
+from nhl_slate import delivery_deadline, first_puck, utc_now
+
+
+def manifest(day, status, **extra):
+    record = {"date": day.isoformat(), "status": status, **extra}
+    dest = Path(os.getenv("NHL_RUN_MANIFEST", "nhl_run_manifest.json"))
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record), encoding="utf-8")
+    tmp.replace(dest)
+    print(json.dumps(record))
+    return record
 
 
 def run() -> dict:
     day = target_date()
+    stamp = utc_now()
+    is_dry = os.getenv("NHL_DRY_RUN") == "1"
     if day < START_DATE and os.getenv("NHL_ALLOW_PRESTART") != "1":
-        print(f"No-op: production starts {START_DATE.isoformat()}")
-        return {"date": day.isoformat(), "status": "prestart"}
+        return manifest(day, "prestart")
+    if not is_dry and day != stamp.astimezone(PACIFIC).date():
+        return manifest(day, "not-current-date")
     games = fetch_games(day)
     if not games:
-        print(f"No regular-season NHL games on {day}")
-        return {"date": day.isoformat(), "status": "no-games"}
+        return manifest(day, "no-games")
+    deadline = delivery_deadline(games)
+    cutoff = first_puck(games)
+    meta = {"first_puck_utc": cutoff.isoformat(), "send_before_utc": deadline.isoformat()}
+    if stamp >= deadline:
+        return manifest(day, "past-pregame-cutoff", **meta)
+    book = None if is_dry else publication_book()
+    if book and existing_publication(book, day):
+        return manifest(day, "already-published", **meta)
     standings = fetch_standings()
     current = fetch_skater_stats(season_id(day))
     prior = fetch_skater_stats(previous_season_id(day))
     pool = build_player_pool({g.away for g in games} | {g.home for g in games}, current, prior)
-    # Today's official dressed list takes precedence. Before it is published,
-    # require participation in the team's most recent completed game. Never
-    # fall back to season roster membership or prior-season statistics.
-    verified_teams = set()
-    for game in games:
-        dressed_today = fetch_game_active_player_ids(game.game_id)
-        for team in (game.away, game.home):
-            candidates = {p["player_id"] for p in pool.get(team, [])}
-            confirmed = dressed_today & candidates
-            if not confirmed:
-                try:
-                    confirmed = fetch_recent_active_skater_ids(team, day) & candidates
-                except Exception as exc:
-                    print(f"Warning: recent-game verification failed for {team}: {exc}")
-            if confirmed:
-                pool[team] = [p for p in pool[team] if p["player_id"] in confirmed]
-                verified_teams.add(team)
-            else:
-                pool[team] = []
-                print(f"Warning: no verified skaters for {team}; excluding team from player picks")
-    if not verified_teams:
-        raise RuntimeError("Fail closed: no verified NHL player eligibility data")
+    from nhl_availability import apply_availability
+    pool, diagnosis = apply_availability(games, pool, day, as_of=utc_now())
+    print(json.dumps({"date": day.isoformat(), "availability": diagnosis}, default=str))
     game_rows = evaluate_games(games, standings)
     goal_rows = goal_scorer_email(games, pool, day)
     cards = best_cards(games, game_rows, pool, day)
-    print(json.dumps({"date": day.isoformat(), "scheduled_games": len(games),
-                      "current_stat_players": len(current), "prior_stat_players": len(prior),
-                      "eligible_players_by_team": {team: len(players) for team, players in pool.items()},
-                      "game_picks": len(game_rows), "goal_picks": len(goal_rows), "cards": len(cards)}))
-    if not game_rows or not goal_rows or not cards:
-        raise RuntimeError("Fail closed: one or more email models produced no verified output")
-    if os.getenv("NHL_DRY_RUN") != "1":
-        from nhl_results_tracker import run as grade_results
-        grade_results()
-        publish_game_email(day, game_rows)
-        publish_goal_email(day, goal_rows)
-        publish_best_cards(day, cards)
-    result = {"date": day.isoformat(), "generated_at_pacific": datetime.now(PACIFIC).isoformat(),
-              "games": game_rows, "goal_scorers": goal_rows, "best_cards": cards}
+    if not goal_rows or not cards:
+        raise RuntimeError("No verified NHL player output; did not publish stale or unverified picks")
+
+    # Freeze both candidate choices before puck drop, even in dry runs.
+    shadow = goal_shadow(goal_rows, games, pool, day, cards=cards)
+    frozen = utc_now()
+    if frozen >= deadline:
+        return manifest(day, "past-pregame-cutoff", **meta)
+    result = {"date": day.isoformat(), "generated_at_pacific": frozen.astimezone(PACIFIC).isoformat(),
+              "games": game_rows, "goal_scorers": goal_rows, "best_cards": cards,
+              "goal_shadow": shadow}
+    if book:
+        try:
+            if not publish_slate(book, day, game_rows, goal_rows, cards, cutoff, deadline):
+                return manifest(day, "already-published", **meta)
+        except TimeoutError:
+            return manifest(day, "past-pregame-cutoff", **meta)
     Path("nhl_output.json").write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-    print(json.dumps({"date": day.isoformat(), "games": len(game_rows), "goal_picks": len(goal_rows), "cards": len(cards)}))
-    return result
+    return manifest(day, "dry-run" if is_dry else "published",
+                    games=len(game_rows), goal_picks=len(goal_rows), cards=len(cards), **meta)
 
 
 if __name__ == "__main__":
     run()
-

@@ -1,194 +1,179 @@
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import gspread
 
-from nhl_common import PACIFIC, WEB_API, get_json, fetch_roster
-from nhl_publish import _client, _sheet, append_unique_rows
-
+from nhl_common import PACIFIC, WEB_API, fetch_roster, get_json
+from nhl_publish import (
+    HISTORY_HEADERS as HEADERS, IDENTITY_HEADERS, IDENTITY_TAB,
+    _checked_values, _client, _replace, _sheet,
+)
 
 HISTORY_TAB = "NHL Best Card Results"
 SUMMARY_TAB = "NHL Best Card Results Email Summary"
-PUBLISHED_TAB = "NHL Best Card Email Summary"
-HEADERS = ["Run Date", "Card", "Game ID", "Matchup", "Pick Type", "Selection", "Team",
-           "Model Score", "Confidence", "Game Status", "Final Score", "Actual", "Result", "Graded At UTC"]
 SUMMARY_HEADERS = ["Result Date", "Card", "Matchup", "Final Score", "Pick Type", "Selection", "Actual", "Result", "Status"]
+FINAL = {"OFF", "FINAL"}
+RETRYABLE = {"", "Pending", "UNVERIFIED", "DNP"}
+# Confirmed late publication from GitHub run 46830422212. Preserve the rows,
+# but don't include them in new metrics or recap selections.
+KNOWN_LATE = {"2026-12-01"}
+
+
+@dataclass
+class Box:
+    state: str
+    score: str
+    by_id: dict[int, dict[str, Any]]
+    by_name: dict[tuple[str, str], list[dict[str, Any]]]
+    complete: bool
+
+
+def normalize(name: str) -> str:
+    stripped = unicodedata.normalize("NFKD", name.casefold())
+    return "".join(c for c in stripped if c.isalnum())
 
 
 def _records(values: list[list[str]]) -> list[dict[str, str]]:
     if not values:
         return []
     return [{h: row[i] if i < len(row) else "" for i, h in enumerate(values[0])}
-            for row in values[1:] if any(str(v).strip() for v in row)]
+            for row in values[1:]]
 
 
-def _players(box: dict[str, Any], roster_names: dict[int, str] | None = None) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
-    stats = box.get("playerByGameStats", {}) or {}
-    for side in ("awayTeam", "homeTeam"):
-        for group in ("forwards", "defense", "defensemen", "goalies"):
-            for player in stats.get(side, {}).get(group, []) or []:
-                name = player.get("name", {}).get("default", "")
-                if name:
-                    result[name.casefold()] = player
-                full_name = (roster_names or {}).get(int(player.get("playerId", 0) or 0))
-                if full_name:
-                    result[full_name.casefold()] = player
-    return result
+def _read_box(raw: dict[str, Any], roster_names=None) -> Box:
+    lookup = roster_names or {}
+    by_id = {}
+    by_name = {}
+    state = str(raw.get("gameState", ""))
+    stats = raw.get("playerByGameStats", {}) or {}
+    teams = [raw.get(f"{side}Team", {}) for side in ("away", "home")]
+    scores = [t.get("score") for t in teams]
+    score = ""
+    if state in FINAL and all(isinstance(s, int) for s in scores) and scores[0] != scores[1]:
+        score = f"{teams[0]['abbrev']} {scores[0]} - {teams[1]['abbrev']} {scores[1]}"
+    counts = []
+    for side, team in zip(("awayTeam", "homeTeam"), teams):
+        side_stats = stats.get(side, {}) or {}
+        distinct = set()
+        for group in ("forwards", "defense", "defensemen"):
+            for player in side_stats.get(group, []) or []:
+                if not player.get("playerId"):
+                    continue
+                pid = int(player["playerId"])
+                distinct.add(pid)
+                by_id[pid] = player
+                names = [player.get("name", {}).get("default", ""), lookup.get(pid, "")]
+                for name in set(normalize(n) for n in names if n):
+                    bucket = by_name.setdefault((team.get("abbrev", ""), name), [])
+                    if all(p.get("playerId") != player.get("playerId") for p in bucket):
+                        bucket.append(player)
+        counts.append(len(distinct))
+    # Do not interpret missing IDs as scratches on a partial or malformed feed.
+    return Box(state, score, by_id, by_name, bool(score and min(counts) >= 12))
 
 
-def _game_details(game_id: str) -> tuple[str, str, dict[str, dict[str, Any]]]:
-    """Return grading details without allowing NHL API throttling to stop today's picks."""
-    try:
-        box = get_json(f"{WEB_API}/gamecenter/{game_id}/boxscore", attempts=3)
-    except Exception as exc:
-        print(f"Warning: results grading deferred for game {game_id}: {exc}")
-        return "", "", {}
-
-    state = str(box.get("gameState", ""))
-    away = box.get("awayTeam", {}) or {}
-    home = box.get("homeTeam", {}) or {}
-    away_name = away.get("abbrev", "AWAY")
-    home_name = home.get("abbrev", "HOME")
-    score = f"{away_name} {away.get('score', '')} - {home_name} {home.get('score', '')}" if state in {"OFF", "FINAL"} else ""
-    roster_names = {}
-    for team in (away_name, home_name):
-        try:
-            for player in fetch_roster(team):
-                roster_names[player["player_id"]] = player["name"]
-        except Exception as exc:
-            print(f"Warning: roster-name enrichment unavailable for {team}: {exc}")
-    return state, score, _players(box, roster_names)
-
-
-def _grade(row: dict[str, str], state: str, score: str, players: dict[str, dict[str, Any]]) -> tuple[str, str]:
-    if state not in {"OFF", "FINAL"}:
+def _grade(row, box: Box, player_id: int | None = None):
+    if box.state not in FINAL or not box.score:
         return "", "Pending"
     pick_type = row["Pick Type"]
     selection = row["Selection"]
     if pick_type == "Game Winner":
-        parts = score.split()
-        away_score = int(parts[1]); home_score = int(parts[4])
-        winner = parts[0] if away_score > home_score else parts[3]
+        parts = box.score.split()
+        winner = parts[0] if int(parts[1]) > int(parts[4]) else parts[3]
         return winner, "HIT" if selection == winner else "MISS"
-    player = players.get(selection.casefold())
-    if not player:
-        # Some NHL boxscores omit or abbreviate the display name. Resolve the
-        # selection against the official roster, then match by playerId.
-        wanted = " ".join(selection.casefold().replace(".", "").split())
-        for key, candidate in players.items():
-            normalized = " ".join(key.replace(".", "").split())
-            if normalized == wanted:
-                player = candidate
-                break
-    if not player:
-        # A missing lookup is not evidence that the player did not play. Keep it
-        # pending so feed/schema mismatches cannot corrupt historical results.
-        return "DNP", "DNP"
-    if pick_type == "Goal Scorer":
-        actual = int(player.get("goals", 0) or 0)
-        return str(actual), "HIT" if actual >= 1 else "MISS"
-    if pick_type == "Player Assist":
-        actual = int(player.get("assists", 0) or 0)
-        return str(actual), "HIT" if actual >= 1 else "MISS"
-    if pick_type == "Shots on Goal":
-        actual = int(player.get("sog", 0) or 0)
-        return str(actual), "HIT" if actual >= 1 else "MISS"
-    return "", "UNSUPPORTED"
+    field = {"Goal Scorer": "goals", "Player Assist": "assists", "Shots on Goal": "sog"}.get(pick_type)
+    if not field:
+        return "", "UNSUPPORTED"
+    if player_id:
+        player = box.by_id.get(player_id)
+    else:
+        matches = box.by_name.get((row.get("Team", ""), normalize(selection)), [])
+        player = matches[0] if len(matches) == 1 else None
+    if player is None:
+        if player_id and box.complete:
+            return "DNP", "DNP"
+        return "", "UNVERIFIED"
+    if field not in player or player[field] is None:
+        return "", "UNVERIFIED"
+    actual = int(player[field])
+    if actual == 0 and re.fullmatch(r"0{1,2}:00", str(player.get("toi", ""))):
+        return ("DNP", "DNP") if box.complete else ("", "UNVERIFIED")
+    return str(actual), "HIT" if actual >= 1 else "MISS"
+
+
+def _id_key(r):
+    return tuple(r.get(k, "") for k in IDENTITY_HEADERS[:-1])
 
 
 def run() -> dict[str, int]:
     book = _client().open_by_key(os.environ["NHL_SPREADSHEET_ID"])
     history = _sheet(book, HISTORY_TAB, rows=5000, cols=len(HEADERS))
-    values = [row for row in history.get_all_values() if any(str(v).strip() for v in row)]
-    if values:
-        while values[0] and not str(values[0][-1]).strip():
-            values[0].pop()
+    values = _checked_values(history, HEADERS)
     if not values:
-        history.update(values=[HEADERS], range_name="A1:N1")
-        values = [HEADERS]
-    if values[0] != HEADERS:
-        raise RuntimeError("NHL Best Card Results header schema mismatch")
-    # Recover the exact published prior-day snapshot before today's publication.
-    result_date = (datetime.now(PACIFIC).date() - timedelta(days=1)).isoformat()
-    snapshot = _records(book.worksheet(PUBLISHED_TAB).get_all_values())
-    snapshot_rows = [[row.get(h, "") for h in HEADERS[:9]] + ["Pending", "", "", "", ""]
-                     for row in snapshot if row.get("Run Date") == result_date]
-    if snapshot_rows:
-        append_unique_rows(HISTORY_TAB, HEADERS, snapshot_rows, key_columns=6)
-        values = history.get_all_values()
+        return {"graded": 0, "summary_rows": 0}
+    try:
+        ids = _records(_checked_values(book.worksheet(IDENTITY_TAB), IDENTITY_HEADERS))
+    except gspread.WorksheetNotFound:
+        ids = []
+    pid_map = {_id_key(r): int(r["NHL Player ID"]) for r in ids if r.get("NHL Player ID", "").isdigit()}
     records = _records(values)
-    cache: dict[str, tuple[str, str, dict[str, dict[str, Any]]]] = {}
+    today = datetime.now(PACIFIC).date()
+    oldest = (today - timedelta(days=10)).isoformat()
+    result_date = (today - timedelta(days=1)).isoformat()
+    eligible = [(i, row) for i, row in enumerate(records, start=2)
+                if oldest <= row.get("Run Date", "") < today.isoformat()
+                and row["Run Date"] not in KNOWN_LATE
+                and row.get("Result") in RETRYABLE]
+    ids_needing_names = {r["Game ID"] for _, r in eligible if r["Pick Type"] != "Game Winner" and
+                         not pid_map.get(_id_key(r))}
+    cached = {}
+    updates = []
     graded = 0
-    for index, row in enumerate(records, start=2):
-        if row.get("Result") not in {"", "Pending", "DNP"}:
-            continue
-        game_id = row.get("Game ID", "")
+    for index, row in eligible:
+        game_id = row.get("Game ID")
         if not game_id:
             continue
-        if game_id not in cache:
-            cache[game_id] = _game_details(game_id)
-        state, score, players = cache[game_id]
-        actual, result = _grade(row, state, score, players)
-        status = "Final" if state in {"OFF", "FINAL"} else state or "Pending"
-        # Do not overwrite a previously final grade with a transient Pending
-        # response from the NHL API. This is especially important during morning
-        # recovery runs when one boxscore may be temporarily unavailable.
-        if status == "Final" or row.get("Game Status") not in {"Final"}:
-            history.update(values=[[status, score, actual, result,
-                                    datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if status == "Final" else ""]],
-                           range_name=f"J{index}:N{index}")
-        if status == "Final":
-            graded += 1
-        if status == "Final" or row.get("Game Status") not in {"Final"}:
-            row.update({"Game Status": status, "Final Score": score, "Actual": actual, "Result": result})
+        if game_id not in cached:
+            try:
+                raw = get_json(f"{WEB_API}/gamecenter/{game_id}/boxscore", attempts=2)
+                names = {}
+                if game_id in ids_needing_names and raw.get("gameState") in FINAL:
+                    for side in ("awayTeam", "homeTeam"):
+                        team = raw.get(side, {}).get("abbrev")
+                        if team:
+                            try:
+                                names.update((r["player_id"], r["name"]) for r in fetch_roster(team))
+                            except Exception as exc:
+                                print(f"Legacy name resolution unavailable for {team}: {exc}")
+                cached[game_id] = _read_box(raw, names)
+            except Exception as exc:
+                print(f"Deferring grading for {game_id}: {exc}")
+                cached[game_id] = Box("", "", {}, {}, False)
+        box = cached[game_id]
+        actual, result = _grade(row, box, pid_map.get(_id_key(row)))
+        if result == "Pending" or (row.get("Result") == "DNP" and result == "UNVERIFIED"):
+            continue
+        if (row.get("Actual"), row.get("Result")) == (actual, result) and row.get("Game Status") == "Final":
+            continue
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        updates.append({"range": f"J{index}:N{index}", "values": [["Final", box.score, actual, result, stamp]]})
+        row.update({"Game Status": "Final", "Final Score": box.score, "Actual": actual, "Result": result})
+        graded += result in {"HIT", "MISS", "DNP"}
+    if updates:
+        history.batch_update(updates, value_input_option="RAW")
 
-    result_date = (datetime.now(PACIFIC).date() - timedelta(days=1)).isoformat()
-
-    # Use the exact final card that was published for the result date. History may
-    # contain revised same-day selections from reruns; those older versions must
-    # not be mixed into the email or historical card totals.
-    published = _records(book.worksheet(PUBLISHED_TAB).get_all_values())
-    published_for_date = [
-        row for row in published if row.get("Run Date") == result_date
-    ]
-    if not published_for_date:
-        # The morning publication may already have replaced the live snapshot.
-        # Recover only this prior date's archived selections.
-        published_for_date = [row for row in records if row.get("Run Date") == result_date]
-    published_keys = {
-        (
-            row.get("Run Date", ""),
-            row.get("Card", ""),
-            row.get("Game ID", ""),
-            row.get("Matchup", ""),
-            row.get("Pick Type", ""),
-            row.get("Selection", ""),
-        )
-        for row in published_for_date
-    }
-    final_rows = [
-        row for row in records
-        if (
-            row.get("Run Date", ""),
-            row.get("Card", ""),
-            row.get("Game ID", ""),
-            row.get("Matchup", ""),
-            row.get("Pick Type", ""),
-            row.get("Selection", ""),
-        ) in published_keys
-    ]
     output = [[result_date, r["Card"], r["Matchup"], r["Final Score"], r["Pick Type"],
                r["Selection"], r["Actual"], r["Result"], r["Game Status"]]
-              for r in final_rows]
+              for r in records if r.get("Run Date") == result_date and result_date not in KNOWN_LATE]
     summary = _sheet(book, SUMMARY_TAB, rows=100, cols=len(SUMMARY_HEADERS))
-    summary.clear()
-    summary.update(values=[SUMMARY_HEADERS] + output,
-                   range_name=f"A1:I{max(1, len(output) + 1)}")
-    summary.freeze(rows=1)
+    if summary.get_all_values() != [SUMMARY_HEADERS] + output:
+        book.batch_update({"requests": [_replace(summary, SUMMARY_HEADERS, output)]})
     return {"graded": graded, "summary_rows": len(output)}
 
 
