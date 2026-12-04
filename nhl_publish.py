@@ -107,7 +107,11 @@ def publication_book():
 
 
 def _checked_values(sheet, headers, *, columns=None):
-    rows = sheet.get_values(columns) if columns else sheet.get_all_values()
+    # Sheets may represent a just-created tab as a single all-blank row.
+    # Keep internal blank rows (their worksheet row numbers matter to grading).
+    rows = list(sheet.get_values(columns) if columns else sheet.get_all_values())
+    while rows and not any(str(value).strip() for value in rows[-1]):
+        rows.pop()
     if rows and rows[0][:len(headers)] != headers:
         raise RuntimeError(f"Unexpected header for {sheet.title}; did not overwrite historical data")
     return rows

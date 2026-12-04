@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/daily_nhl.yml'
       - 'nhl_common.py'
+      - 'nhl_publish.py'
   workflow_dispatch:
     inputs:
       target_date:

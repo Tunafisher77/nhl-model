@@ -86,3 +86,11 @@ def test_atomic_publication_has_all_three_tables_and_marker(monkeypatch):
     with pytest.raises(TimeoutError):
         nhl_publish.publish_slate(late, DAY, [], [], [{}], puck, deadline, clock=lambda: deadline)
     assert not hasattr(late, "values")
+
+
+def test_just_created_sheet_blank_row_is_not_a_schema_mismatch():
+    class Sheet:
+        title = "New NHL log"
+        def get_all_values(self):
+            return [["", "", " "]]
+    assert nhl_publish._checked_values(Sheet(), nhl_publish.META_HEADERS) == []
