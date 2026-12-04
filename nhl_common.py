@@ -120,7 +120,7 @@ def _stats_query(report: str, season: int) -> list[dict[str, Any]]:
         "isGame": "false",
         "start": 0,
         "limit": 100,
-        "sort": json.dumps([{"property": "points", "direction": "DESC"}]),
+        "sort": json.dumps([{"property": "playerId", "direction": "ASC"}]),
         "cayenneExp": f"seasonId={season} and gameTypeId=2",
     }
     rows: list[dict[str, Any]] = []
@@ -132,8 +132,11 @@ def _stats_query(report: str, season: int) -> list[dict[str, Any]]:
         if not page:
             return rows
         ids = {int(row["playerId"]) for row in page if row.get("playerId")}
-        if ids and ids <= seen:
-            raise DataError("NHL stats pagination returned a repeated page")
+        # A points sort has large tied groups. Stable unique IDs avoid page
+        # drift while retaining the same underlying skater statistics.
+        ordered = [int(row["playerId"]) for row in page if row.get("playerId")]
+        if not ordered or ordered != sorted(ids) or (seen and ordered[0] <= max(seen)):
+            raise DataError(f"NHL stats pagination did not advance in player-ID order at {start}")
         seen.update(ids)
         rows.extend(page)
         total = payload.get("total")

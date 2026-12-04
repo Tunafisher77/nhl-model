@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/daily_nhl.yml'
+      - 'nhl_common.py'
   workflow_dispatch:
     inputs:
       target_date:

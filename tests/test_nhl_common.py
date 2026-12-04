@@ -45,3 +45,17 @@ def test_recent_game_verification_fails_closed_without_completed_game(monkeypatc
     import nhl_common
     monkeypatch.setattr(nhl_common, "get_json", lambda url: {"games": []})
     assert nhl_common.fetch_recent_active_skater_ids("LAK", date(2026, 11, 4)) == set()
+
+
+def test_skater_stats_use_unique_order_and_keep_all_pages(monkeypatch):
+    import nhl_common
+    import json
+
+    def get(url, *, params):
+        assert json.loads(params["sort"]) == [{"property": "playerId", "direction": "ASC"}]
+        start = params["start"]
+        return {"data": [{"playerId": i} for i in range(start + 1, min(start + 101, 103))],
+                "total": 102}
+
+    monkeypatch.setattr(nhl_common, "get_json", get)
+    assert list(nhl_common.fetch_skater_stats(20262027)) == list(range(1, 103))
