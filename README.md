@@ -74,3 +74,14 @@ Use **Actions → Daily NHL Picks → Run workflow** with a target date. Before 
   scores (`python nhl_goal_backtest.py path/to/nhl_output.json ...`).
   Archived emails do not contain the counterfactual candidates. Collect a
   forward sample before changing scoring or claiming better performance.
+
+### Missed-schedule fallback
+
+The morning delivery watchdog is independent of the GitHub cron. When the
+existing NHL reports have no current publication and a run is not already
+active, it can create one dated `nhl-delivery-recovery/YYYY-MM-DD` branch
+from current `main`. The owner-only recovery workflow accepts today's
+Pacific date, starts the existing publisher on `main`, and needs no saved
+credential. Scheduled and recovery runs share one concurrency group. The
+publication log and mailer's per-date guards still prevent duplicate output,
+and the pregame cutoff applies to every path. This does not change the picks.

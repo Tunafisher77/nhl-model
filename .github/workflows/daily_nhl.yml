@@ -1,4 +1,5 @@
 name: Daily NHL Picks
+run-name: ${{ inputs.target_date && format('Daily NHL Picks ({0})', inputs.target_date) || 'Daily NHL Picks' }}
 
 on:
   push:
@@ -28,7 +29,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: daily-nhl-${{ github.event.inputs.target_date || 'today' }}
+  # A fallback may overlap a late cron run. Serialize all publication paths.
+  group: daily-nhl-publication
   cancel-in-progress: false
 
 jobs:
