@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 from nhl_common import (
@@ -22,6 +24,22 @@ def manifest(day, status, **extra):
     tmp.replace(dest)
     print(json.dumps(record))
     return record
+
+
+RECAP_TIMEOUT_SECONDS = 45
+RECAP_MIN_HEADROOM_SECONDS = 300
+
+
+def prepare_recap(deadline):
+    """Try the recap before publishing, without risking the pregame picks."""
+    if (deadline - utc_now()).total_seconds() < RECAP_MIN_HEADROOM_SECONDS:
+        print("Skipping pre-send NHL recap to protect the pregame cutoff.")
+        return
+    try:
+        subprocess.run([sys.executable, "-m", "nhl_results_tracker", "--recap-only"],
+                       check=True, timeout=RECAP_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Pre-send NHL recap deferred ({type(exc).__name__}); continuing with picks.")
 
 
 def run() -> dict:
@@ -65,6 +83,7 @@ def run() -> dict:
               "games": game_rows, "goal_scorers": goal_rows, "best_cards": cards,
               "goal_shadow": shadow}
     if book:
+        prepare_recap(deadline)
         try:
             if not publish_slate(book, day, game_rows, goal_rows, cards, cutoff, deadline):
                 return manifest(day, "already-published", **meta)

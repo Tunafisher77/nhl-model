@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -111,9 +113,24 @@ def _id_key(r):
     return tuple(r.get(k, "") for k in IDENTITY_HEADERS[:-1])
 
 
-def run() -> dict[str, int]:
+def recap_is_complete(rows):
+    if not rows or any(r[7] not in {"HIT", "MISS", "DNP"} or r[8] != "Final" or not r[3] for r in rows):
+        return False
+    counts = Counter((r[1], r[2]) for r in rows)
+    distinct_picks = {(r[1], r[2], r[4], r[5]) for r in rows}
+    return all(n == 7 for n in counts.values()) and len(distinct_picks) == len(rows)
+
+
+def run(*, recap_only=False) -> dict[str, int]:
+    """The morning path only prepares the recap; the scheduled job owns history."""
     book = _client().open_by_key(os.environ["NHL_SPREADSHEET_ID"])
-    history = _sheet(book, HISTORY_TAB, rows=5000, cols=len(HEADERS))
+    if recap_only:
+        try:
+            history = book.worksheet(HISTORY_TAB)
+        except gspread.WorksheetNotFound:
+            return {"graded": 0, "summary_rows": 0}
+    else:
+        history = _sheet(book, HISTORY_TAB, rows=5000, cols=len(HEADERS))
     values = _checked_values(history, HEADERS)
     if not values:
         return {"graded": 0, "summary_rows": 0}
@@ -128,6 +145,7 @@ def run() -> dict[str, int]:
     result_date = (today - timedelta(days=1)).isoformat()
     eligible = [(i, row) for i, row in enumerate(records, start=2)
                 if oldest <= row.get("Run Date", "") < today.isoformat()
+                and (not recap_only or row["Run Date"] == result_date)
                 and row["Run Date"] not in KNOWN_LATE
                 and row.get("Result") in RETRYABLE]
     ids_needing_names = {r["Game ID"] for _, r in eligible if r["Pick Type"] != "Game Winner" and
@@ -165,12 +183,16 @@ def run() -> dict[str, int]:
         updates.append({"range": f"J{index}:N{index}", "values": [["Final", box.score, actual, result, stamp]]})
         row.update({"Game Status": "Final", "Final Score": box.score, "Actual": actual, "Result": result})
         graded += result in {"HIT", "MISS", "DNP"}
-    if updates:
+    if updates and not recap_only:
         history.batch_update(updates, value_input_option="RAW")
 
     output = [[result_date, r["Card"], r["Matchup"], r["Final Score"], r["Pick Type"],
                r["Selection"], r["Actual"], r["Result"], r["Game Status"]]
               for r in records if r.get("Run Date") == result_date and result_date not in KNOWN_LATE]
+    # The two paths may run at the same time. Neither overwrites a recap
+    # with partial Pending/UNVERIFIED rows, which could race a verified one.
+    if not recap_is_complete(output):
+        return {"graded": graded, "summary_rows": 0}
     summary = _sheet(book, SUMMARY_TAB, rows=100, cols=len(SUMMARY_HEADERS))
     if summary.get_all_values() != [SUMMARY_HEADERS] + output:
         book.batch_update({"requests": [_replace(summary, SUMMARY_HEADERS, output)]})
@@ -178,4 +200,7 @@ def run() -> dict[str, int]:
 
 
 if __name__ == "__main__":
-    print(run())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--recap-only", action="store_true",
+                        help="Verify yesterday's summary without updating historical grades")
+    print(run(recap_only=parser.parse_args().recap_only))

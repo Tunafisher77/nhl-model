@@ -94,3 +94,129 @@ def test_just_created_sheet_blank_row_is_not_a_schema_mismatch():
         def get_all_values(self):
             return [["", "", " "]]
     assert nhl_publish._checked_values(Sheet(), nhl_publish.META_HEADERS) == []
+
+
+def test_recap_is_bounded_and_skips_close_to_puck(monkeypatch):
+    from datetime import timedelta
+    import subprocess
+    now = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+    monkeypatch.setattr(daily, "utc_now", lambda: now)
+    seen = []
+
+    def timeout(cmd, *, check, timeout):
+        seen.append((cmd, check, timeout))
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(daily.subprocess, "run", timeout)
+    daily.prepare_recap(now + timedelta(minutes=4, seconds=59))
+    assert not seen
+    daily.prepare_recap(now + timedelta(minutes=5))
+    assert seen == [([daily.sys.executable, "-m", "nhl_results_tracker", "--recap-only"], True, 45)]
+
+
+def test_publish_follows_recap_without_changing_idempotency(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 4, 18, tzinfo=timezone.utc)
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    book = object()
+    for name, stub in {
+        "target_date": lambda: DAY,
+        "utc_now": lambda: now,
+        "fetch_games": lambda _: [GAME],
+        "publication_book": lambda: book,
+        "existing_publication": lambda *_: False,
+        "fetch_standings": lambda: {},
+        "fetch_skater_stats": lambda _: {},
+        "build_player_pool": lambda *_: [],
+        "evaluate_games": lambda *_: [1],
+        "goal_scorer_email": lambda *_: [1],
+        "best_cards": lambda *_: [1],
+        "goal_shadow": lambda *_args, **_kwargs: {},
+        "prepare_recap": lambda _: calls.append("recap"),
+        "publish_slate": lambda *_: calls.append("publish") or True,
+    }.items():
+        monkeypatch.setattr(daily, name, stub)
+    monkeypatch.setattr("nhl_availability.apply_availability", lambda *_args, **_kwargs: ([], {}))
+    assert daily.run()["status"] == "published"
+    assert calls == ["recap", "publish"]
+    monkeypatch.setattr(daily, "existing_publication", lambda *_: True)
+    assert daily.run()["status"] == "already-published"
+    assert calls == ["recap", "publish"]
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_recap_only_writes_verified_summary_not_historical_grades(monkeypatch, verify):
+    import nhl_results_tracker as tracker
+
+    now = datetime(2026, 12, 5, 18, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    class History:
+        title = tracker.HISTORY_TAB
+
+        def get_all_values(self):
+            rows = []
+            for i, pick in enumerate(["Game Winner", "Goal Scorer", "Goal Scorer",
+                                      "Player Assist", "Player Assist", "Shots on Goal", "Shots on Goal"]):
+                rows.append([DAY.isoformat(), "1", "123", "BUF at EDM", pick,
+                             "EDM" if i == 0 else f"Skater {i}", "EDM", "", "", "Pending", "", "", "", ""])
+            return [tracker.HEADERS] + rows
+
+        def batch_update(self, *args, **kwargs):
+            pytest.fail("morning recap must not change history")
+
+    class Identities:
+        title = tracker.IDENTITY_TAB
+
+        def get_all_values(self):
+            picks = ["Goal Scorer", "Goal Scorer", "Player Assist", "Player Assist", "Shots on Goal", "Shots on Goal"]
+            return [tracker.IDENTITY_HEADERS] + [[DAY.isoformat(), "1", "123", pick, f"Skater {i}", "EDM", str(i)]
+                                                 for i, pick in enumerate(picks, start=1)]
+
+    class Summary:
+        id = 99
+
+        def get_all_values(self):
+            return []
+
+        def get_values(self, _):
+            return []
+
+    class Book:
+        requests = []
+
+        def worksheet(self, name):
+            return {tracker.HISTORY_TAB: History(), tracker.IDENTITY_TAB: Identities(),
+                    tracker.SUMMARY_TAB: Summary()}[name]
+
+        def batch_update(self, obj):
+            self.requests = obj["requests"]
+
+        def open_by_key(self, _):
+            return self
+
+    book = Book()
+    def player(i):
+        stats = {"goals": int(i == 1), "assists": int(i == 3), "sog": 2, "toi": "10:00", "playerId": i}
+        if i == 6 and not verify:
+            del stats["sog"]
+        return stats
+    raw = {"gameState": "OFF", "awayTeam": {"abbrev": "BUF", "score": 1},
+           "homeTeam": {"abbrev": "EDM", "score": 2},
+           "playerByGameStats": {"homeTeam": {"forwards": [player(i) for i in range(1, 7)]}}}
+    monkeypatch.setenv("NHL_SPREADSHEET_ID", "test")
+    monkeypatch.setattr(tracker, "datetime", Clock)
+    monkeypatch.setattr(tracker, "_client", lambda: book)
+    monkeypatch.setattr(tracker, "get_json", lambda *_args, **_kwargs: raw)
+    result = tracker.run(recap_only=True)
+    assert result["summary_rows"] == (7 if verify else 0)
+    assert len(book.requests) == int(verify)
+    if verify:
+        rows = book.requests[0]["updateCells"]["rows"]
+        assert len(rows) == 8
+        assert all(row["values"][0]["userEnteredValue"]["stringValue"] == DAY.isoformat()
+                   for row in rows[1:])
