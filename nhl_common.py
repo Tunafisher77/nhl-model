@@ -5,6 +5,7 @@ import json
 import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import lru_cache
@@ -74,7 +75,7 @@ def get_json(url: str, *, params: dict[str, Any] | None = None, attempts: int = 
             last = exc
             if attempt + 1 < attempts:
                 time.sleep(min(2 ** attempt, 8))
-    raise DataError(f"NHL request failed after {attempts} attempts: {url}: {last}")
+    raise DataError(f"NHL request failed after {attempts} attempts: {url}: {last}") from last
 
 
 def fetch_games(day: date) -> list[Game]:
@@ -145,8 +146,52 @@ def _stats_query(report: str, season: int) -> list[dict[str, Any]]:
     raise DataError("NHL stats exceeded the pagination safety limit")
 
 
+SKATER_TOTAL_FIELDS = ("gamesPlayed", "goals", "assists", "points", "shots")
+
+
+def _club_skater_totals(season: int, team: str) -> list[dict[str, Any]]:
+    payload = get_json(f"{WEB_API}/club-stats/{team}/{season}/2")
+    rows = payload.get("skaters")
+    if str(payload.get("season")) != str(season) or payload.get("gameType") != 2 or not rows:
+        raise DataError(f"Missing or incorrect NHL club stats for {team}, {season}")
+    ids: set[int] = set()
+    for row in rows:
+        pid = row.get("playerId")
+        if type(pid) is not int or pid <= 0 or pid in ids or any(
+            type(row.get(key)) is not int or row[key] < 0 for key in SKATER_TOTAL_FIELDS
+        ):
+            raise DataError(f"Invalid or duplicate NHL club skater for {team}, {season}: {pid}")
+        ids.add(pid)
+    return rows
+
+
+def _skater_stats_from_clubs(season: int) -> dict[int, dict[str, Any]]:
+    teams = sorted(fetch_standings())
+    if len(teams) != 32:
+        raise DataError(f"NHL standings listed {len(teams)} clubs, expected 32")
+    totals: dict[int, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for rows in pool.map(lambda team: _club_skater_totals(season, team), teams):
+            for row in rows:
+                pid = row["playerId"]
+                total = totals.setdefault(pid, {"playerId": pid, **dict.fromkeys(SKATER_TOTAL_FIELDS, 0)})
+                # Club rows cover games played for that club, including partial
+                # seasons for traded skaters. Restore full-season counting totals.
+                for field in SKATER_TOTAL_FIELDS:
+                    total[field] += row[field]
+    return totals
+
+
 def fetch_skater_stats(season: int) -> dict[int, dict[str, Any]]:
-    rows = _stats_query("skater/summary", season)
+    try:
+        rows = _stats_query("skater/summary", season)
+    except DataError as exc:
+        cause = exc.__cause__
+        response = cause.response if isinstance(cause, requests.HTTPError) else None
+        if response is None or response.status_code != 400:
+            raise
+        print(f"NHL league skater summary rejected {season}; using official club totals.")
+        return _skater_stats_from_clubs(season)
     return {int(r["playerId"]): r for r in rows if r.get("playerId")}
 
 
